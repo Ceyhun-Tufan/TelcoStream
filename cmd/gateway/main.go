@@ -59,7 +59,6 @@ func main() {
 	cdrHandler := api.NewCDRHandler(producer)
 	r.With(api.RateLimitMiddleware(limiter)).Post("/api/v1/cdr", cdrHandler.IngestCDR)
 
-	// http server
 	server := &http.Server{
 		Addr:         ":8080",
 		Handler:      r,
@@ -79,7 +78,7 @@ func main() {
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
-	<-quit // Sinyal gelene kadar burada bloklanır
+	<-quit // sinyal gelene kadar burada bekler
 	log.Println("Shutdown signal received, shutting down gracefully...")
 
 	// Kapanma için 5 saniyelik muhlet
