@@ -42,7 +42,7 @@ func main() {
 
 	script := redis.NewScript(string(luaScriptBytes))
 
-	// bir saniyede en fazla 1 istek
+	// bir saniyede en fazla 5 istek
 	limiter := ratelimit.NewLimiter(rdb, script, 5, 1*time.Second)
 
 	// Route ve Middleware
