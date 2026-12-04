@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"sync"
@@ -27,10 +29,11 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/moby/moby/api/types/container"
+	"github.com/moby/moby/api/types/network"
 	"github.com/redis/go-redis/v9"
 	kafkago "github.com/segmentio/kafka-go"
 	"github.com/testcontainers/testcontainers-go"
-	tckafka "github.com/testcontainers/testcontainers-go/modules/kafka"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
 
@@ -106,9 +109,51 @@ func startPostgres(t *testing.T, ctx context.Context) *pgxpool.Pool {
 	return pool
 }
 
+func freePort(t *testing.T) int {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to allocate free port: %v", err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return port
+}
+
 func startKafka(t *testing.T, ctx context.Context) []string {
 	t.Helper()
-	ctr, err := tckafka.Run(ctx, "confluentinc/confluent-local:7.5.0")
+	hostPort := freePort(t)
+	advertised := fmt.Sprintf("PLAINTEXT://localhost:%d", hostPort)
+
+	ctr, err := testcontainers.Run(ctx, "apache/kafka:latest",
+		testcontainers.WithExposedPorts("9092/tcp"),
+		testcontainers.WithHostConfigModifier(func(hc *container.HostConfig) {
+			hc.PortBindings = network.PortMap{
+				network.MustParsePort("9092/tcp"): []network.PortBinding{
+					{
+						HostIP:   netip.MustParseAddr("127.0.0.1"),
+						HostPort: fmt.Sprintf("%d", hostPort),
+					},
+				},
+			}
+		}),
+		testcontainers.WithEnv(map[string]string{
+			"KAFKA_NODE_ID":                                "1",
+			"KAFKA_PROCESS_ROLES":                          "broker,controller",
+			"KAFKA_LISTENERS":                              "PLAINTEXT://:9092,CONTROLLER://:9093",
+			"KAFKA_ADVERTISED_LISTENERS":                   advertised,
+			"KAFKA_CONTROLLER_LISTENER_NAMES":              "CONTROLLER",
+			"KAFKA_LISTENER_SECURITY_PROTOCOL_MAP":         "CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT",
+			"KAFKA_CONTROLLER_QUORUM_VOTERS":               "1@localhost:9093",
+			"KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR":       "1",
+			"KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR": "1",
+			"KAFKA_TRANSACTION_STATE_LOG_MIN_ISR":          "1",
+			"KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS":       "0",
+		}),
+		testcontainers.WithWaitStrategy(
+			wait.ForLog("Kafka Server started").WithStartupTimeout(60*time.Second),
+		),
+	)
 	if err != nil {
 		t.Fatalf("failed to start kafka container: %v", err)
 	}
@@ -116,11 +161,7 @@ func startKafka(t *testing.T, ctx context.Context) []string {
 		_ = testcontainers.TerminateContainer(ctr)
 	})
 
-	brokers, err := ctr.Brokers(ctx)
-	if err != nil {
-		t.Fatalf("failed to get kafka brokers: %v", err)
-	}
-	return brokers
+	return []string{fmt.Sprintf("localhost:%d", hostPort)}
 }
 
 func createTopics(t *testing.T, broker string, topics ...string) {

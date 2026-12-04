@@ -89,6 +89,7 @@ go run cmd/notifier/main.go       # Alert Notification Consumer
 go test -v -race ./...
 
 # Hermetic integration tests (spins up isolated Redis, Postgres & Kafka via Testcontainers)
+# On Windows Docker Desktop, set TESTCONTAINERS_RYUK_DISABLED=true first
 go test -tags=integration -v -race ./tests/...
 ```
 
