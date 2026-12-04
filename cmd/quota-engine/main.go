@@ -13,8 +13,10 @@ import (
 	"telco-stream/internal/domain"
 	"telco-stream/internal/kafka"
 	"telco-stream/internal/quota"
+	"telco-stream/internal/storage"
 	"telco-stream/internal/worker"
 
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
 	kafkago "github.com/segmentio/kafka-go"
 )
@@ -24,6 +26,7 @@ const (
 	alertTopic      = "quota-alerts"
 	consumerGroupID = "quota-engine-group"
 	redisAddr       = "localhost:6379"
+	postgresDSN     = "postgres://postgres:postgres@localhost:5432/telco_stream?sslmode=disable"
 	numWorkers      = 8
 	queueSize       = 1000
 	jobTimeout      = 5 * time.Second
@@ -45,7 +48,22 @@ func main() {
 		}
 	}()
 
-	// 2. Kafka Consumer (cdr-events) ve Alert Producer (quota-alerts)
+	// 2. PostgreSQL connection pool ve Micro-Batch Writer
+	dbCtx, cancelDB := context.WithTimeout(context.Background(), 5*time.Second)
+	pgPool, err := pgxpool.New(dbCtx, postgresDSN)
+	cancelDB()
+	if err != nil {
+		log.Fatalf("failed to connect to postgres: %v", err)
+	}
+	defer pgPool.Close()
+
+	persister := storage.NewPostgresPersister(pgPool)
+	batchWriter := storage.NewBatchWriter(persister, storage.BatchWriterConfig{
+		BatchSize:     storage.DefaultBatchSize,
+		FlushInterval: storage.DefaultFlushInterval,
+	})
+
+	// 3. Kafka Consumer (cdr-events) ve Alert Producer (quota-alerts)
 	consumer := kafka.NewConsumer(kafkaBrokers, cdrTopic, consumerGroupID)
 	defer func() {
 		if err := consumer.Close(); err != nil {
@@ -60,15 +78,12 @@ func main() {
 		}
 	}()
 
-	// 3. Quota Engine ve Worker Pool
+	// 4. Quota Engine ve Worker Pool
 	store := quota.NewRedisQuotaStore(rdb)
 	engine := quota.NewEngine(store, alertProducer)
 
 	pool := worker.NewPool(numWorkers, queueSize)
 
-	// İki ayrı context kullanıyoruz:
-	// - consumerCtx: Shutdown sinyali gelince yeni Kafka mesajı çekmeyi ANINDA durdurur.
-	// - workerCtx:   Havuzda o an işlenen mevcut mesajların yarıda kesilmeden bitmesine izin verir.
 	consumerCtx, cancelConsumer := context.WithCancel(context.Background())
 	workerCtx, cancelWorkers := context.WithCancel(context.Background())
 	defer cancelWorkers()
@@ -76,7 +91,7 @@ func main() {
 	pool.Start(workerCtx)
 	log.Printf("Worker pool started (workers=%d, queue=%d)", numWorkers, queueSize)
 
-	// 4. Kafka Consumer okuma döngüsü (ayrı goroutine)
+	// 5. Kafka Consumer okuma döngüsü
 	consumerDone := make(chan struct{})
 	go func() {
 		defer close(consumerDone)
@@ -91,11 +106,9 @@ func main() {
 				continue
 			}
 
-			// Her mesajı closure içine kopyalayarak Worker Pool'a teslim ediyoruz.
-			// Kuyruk dolarsa Submit burada bloklanır ve Kafka'dan okuma yavaşlar (Backpressure).
 			m := msg
 			err = pool.Submit(consumerCtx, func(ctx context.Context) {
-				handleMessage(ctx, consumer, engine, m)
+				handleMessage(ctx, consumer, engine, batchWriter, m)
 			})
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
@@ -106,19 +119,18 @@ func main() {
 		}
 	}()
 
-	// 5. Graceful Shutdown sinyali dinleme
+	// 6. Graceful Shutdown
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
 
 	<-quit
 	log.Println("Shutdown signal received, stopping Quota Engine gracefully...")
 
-	// Adım A: Önce yeni mesaj çekmeyi durdur ve consumer döngüsünün çıkmasını bekle.
-	// Böylece pool.Shutdown() sonrasında hiçbir goroutine pool.Submit() çağıramaz.
+	// Adım A: Yeni Kafka mesajı çekmeyi durdur.
 	cancelConsumer()
 	<-consumerDone
 
-	// Adım B: Kuyrukta ve çalışan worker'lardaki işlerin bitmesini en fazla shutdownTimeout kadar bekle.
+	// Adım B: Aktif worker işlerinin bitmesini bekle.
 	poolDone := make(chan struct{})
 	go func() {
 		defer close(poolDone)
@@ -134,31 +146,43 @@ func main() {
 		<-poolDone
 	}
 
+	// Adım C: Buffer'da kalan CDR kayıtlarını PostgreSQL'e son kez flush et.
+	log.Println("Flushing remaining CDR batch to PostgreSQL...")
+	batchWriter.Close()
+
 	log.Println("Quota Engine service stopped safely.")
 }
 
-func handleMessage(ctx context.Context, consumer kafka.Consumer, engine *quota.Engine, msg kafkago.Message) {
+func handleMessage(
+	ctx context.Context,
+	consumer kafka.Consumer,
+	engine *quota.Engine,
+	batchWriter *storage.BatchWriter,
+	msg kafkago.Message,
+) {
 	jobCtx, cancel := context.WithTimeout(ctx, jobTimeout)
 	defer cancel()
 
 	var event domain.CDREvent
 	if err := json.Unmarshal(msg.Value, &event); err != nil {
-		// Poison pill: Bozuk JSON tüketiciyi sonsuz döngüye sokmamalı, loglayıp commit ediyoruz.
 		log.Printf("poison pill (invalid json) at partition=%d offset=%d: %v", msg.Partition, msg.Offset, err)
 		commitOrLog(jobCtx, consumer, msg)
 		return
 	}
 
 	if err := event.Validate(); err != nil {
-		// Poison pill: İş kurallarına aykırı CDR, loglayıp commit ediyoruz.
 		log.Printf("poison pill (validation failed) event_id=%s partition=%d offset=%d: %v", event.EventID, msg.Partition, msg.Offset, err)
 		commitOrLog(jobCtx, consumer, msg)
 		return
 	}
 
 	if err := engine.ProcessCDR(jobCtx, event); err != nil {
-		// Geçici hata (Redis/Kafka erişim sorunu vb.): Offset'i COMMIT ETMİYORUZ (at-least-once).
 		log.Printf("failed to process cdr event_id=%s subscriber=%s: %v", event.EventID, event.SubscriberID, err)
+		return
+	}
+
+	if err := batchWriter.Add(jobCtx, event); err != nil {
+		log.Printf("failed to enqueue cdr for batch persistence event_id=%s: %v", event.EventID, err)
 		return
 	}
 
