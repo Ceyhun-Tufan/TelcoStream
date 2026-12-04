@@ -49,26 +49,17 @@ flowchart TD
 
 ---
 
-## 🚀 Current Status (Completed Milestones)
+## 🚀 Completed Milestones (All 7 Phases Complete)
 
-The first three core phases of the system are implemented and verified live:
+All core phases of the system are implemented and verified:
 
-* [x] **Infrastructure (Docker Compose):** Containerized ZooKeeper-less **Kafka (KRaft Mode)**, **Redis 7 (Alpine)**, and **PostgreSQL 16 (Alpine)**.
-* [x] **Domain Layer:** Defined standard CDR models with strict telecom business rule validation (`Validate()`).
-* [x] **Kafka Producer:** Implemented using pure Go (`segmentio/kafka-go`) with a `SubscriberID`-based hash partitioning strategy (guarantees strictly ordered event processing per subscriber).
-* [x] **Ingestion HTTP Gateway:** Asynchronous ingestion endpoint powered by `go-chi/chi/v5` returning `HTTP 202 Accepted`.
-* [x] **Graceful Shutdown:** Production-ready lifecycle management handling `SIGINT` and `SIGTERM` with bounded context timeouts.
-* [x] **Partitioning & Topologies:** Topic `cdr-events` configured with 3 partitions for horizontal consumer scalability.
-* [x] **Distributed Rate Limiter (Phase 3):** Redis Sorted Set (ZSET) atomic Sliding Window Log engine via embedded Lua scripts, enforced via Chi HTTP Middleware returning `HTTP 429 Too Many Requests`.
-
----
-
-## 🛠️ Roadmap (Upcoming Phases)
-
-* [ ] **Phase 4 (Quota Engine & Worker Pool):** Fixed-size Goroutine Worker Pool with backpressure controls and Redis atomic `DECRBY` balance updates.
-* [ ] **Phase 5 (PostgreSQL Micro-Batching):** Write-behind caching buffer flushing via `time.Ticker` using high-speed binary `pgx.CopyFrom`.
-* [ ] **Phase 6 (Observability & Load Testing):** Prometheus metrics instrumentation, Grafana visualization, and 2,000+ RPS stress testing via `k6`.
-* [ ] **Phase 7 (Integration Testing):** Hermetic integration test suite utilizing `testcontainers-go`.
+* [x] **Phase 1 — Infrastructure (Docker Compose):** Containerized ZooKeeper-less **Kafka (KRaft Mode)**, **Redis 7 (Alpine)**, **PostgreSQL 16 (Alpine)** (auto-migrated), **Prometheus**, and **Grafana** (auto-provisioned dashboard).
+* [x] **Phase 2 — Ingestion Gateway & Kafka Producer:** Domain CDR validation (`Validate()`), `go-chi/chi/v5` asynchronous `HTTP 202 Accepted` endpoint, pure-Go `segmentio/kafka-go` producer with `SubscriberID` hash partitioning, and bounded Graceful Shutdown.
+* [x] **Phase 3 — Distributed Rate Limiter:** Redis Sorted Set (ZSET) atomic Sliding Window Log via Lua script (`EVALSHA`), enforced via Chi HTTP Middleware returning `HTTP 429 Too Many Requests` with `Retry-After: 1`.
+* [x] **Phase 4 — Quota Engine & Worker Pool:** Manual-commit Kafka Consumer Group (`FetchMessage`/`CommitMessages`), fixed-size Goroutine Worker Pool with backpressure and panic recovery, Redis atomic `DECRBY` balance deduction, and single-trigger `QUOTA_EXHAUSTED` alert deduplication (`quota-alerts`).
+* [x] **Phase 5 — PostgreSQL Micro-Batching & Alert Service:** Write-behind memory buffer flushing every **5s** (`time.Ticker`), **1,000 records**, or on Graceful Shutdown via binary `pgx.CopyFrom` with bounded retries; plus `cmd/notifier` Alert Consumer service.
+* [x] **Phase 6 — Observability & Load Testing:** Prometheus metrics (`/metrics` on Gateway `:8080` and Quota Engine `:9090`), Grafana auto-provisioned dashboard (`:3000`), and `k6` 2,000+ RPS stress + 429 abuse test suite (`scripts/k6-load-test.js`).
+* [x] **Phase 7 — Hermetic Integration Testing:** Real Docker container test suite (`tests/integration_test.go`, `//go:build integration`) using `testcontainers-go` for Redis Lua concurrency, PostgreSQL `CopyFrom` batching, and full end-to-end pipeline verification.
 
 ---
 
@@ -77,6 +68,7 @@ The first three core phases of the system are implemented and verified live:
 ### 1. Prerequisites
 * **Go** (1.27 or higher)
 * **Docker Desktop** (WSL 2 backend on Windows)
+* **k6** *(optional, for running `scripts/k6-load-test.js`)*
 
 ### 2. Start Infrastructure
 ```bash
@@ -84,12 +76,23 @@ cd deployments
 docker compose up -d
 ```
 
-### 3. Launch Ingestion Gateway
+### 3. Launch Services (in separate terminals)
 ```bash
-go run cmd/gateway/main.go
+go run cmd/gateway/main.go        # Ingestion Gateway (:8080, /metrics)
+go run cmd/quota-engine/main.go   # Quota Engine & Batch Writer (:9090/metrics)
+go run cmd/notifier/main.go       # Alert Notification Consumer
 ```
 
-### 4. Send Sample CDR Event (PowerShell / cURL)
+### 4. Run Tests
+```bash
+# Fast unit tests with race detector
+go test -v -race ./...
+
+# Hermetic integration tests (spins up isolated Redis, Postgres & Kafka via Testcontainers)
+go test -tags=integration -v -race ./tests/...
+```
+
+### 5. Send Sample CDR Event (PowerShell / cURL)
 ```powershell
 Invoke-RestMethod -Uri "http://localhost:8080/api/v1/cdr" -Method Post -ContentType "application/json" -Body '{"event_id":"evt-101","subscriber_id":"5321112233","data_used_mb":50,"cell_tower_id":"IST-KADIKOY-01"}'
 ```
