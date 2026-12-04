@@ -41,6 +41,9 @@ func (h *CDRHandler) IngestCDR(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusAccepted)
-	w.Write([]byte(`{"status":"accepted","event_id":"` + event.EventID + `"}`))
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status":   "accepted",
+		"event_id": event.EventID,
+	})
 
 }
