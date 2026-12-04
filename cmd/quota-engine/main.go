@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -15,6 +16,7 @@ import (
 	"telco-stream/internal/quota"
 	"telco-stream/internal/storage"
 	"telco-stream/internal/worker"
+	"telco-stream/pkg/telemetry"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/redis/go-redis/v9"
@@ -27,6 +29,7 @@ const (
 	consumerGroupID = "quota-engine-group"
 	redisAddr       = "localhost:6379"
 	postgresDSN     = "postgres://postgres:postgres@localhost:5432/telco_stream?sslmode=disable"
+	metricsAddr     = ":9090"
 	numWorkers      = 8
 	queueSize       = 1000
 	jobTimeout      = 5 * time.Second
@@ -37,6 +40,21 @@ func main() {
 	log.Println("Starting Quota Engine Service...")
 
 	kafkaBrokers := []string{"localhost:9092"}
+
+	// 0. Prometheus metrics HTTP sunucusu (:9090/metrics)
+	metricsMux := http.NewServeMux()
+	metricsMux.Handle("/metrics", telemetry.Handler())
+	metricsServer := &http.Server{
+		Addr:        metricsAddr,
+		Handler:     metricsMux,
+		ReadTimeout: 5 * time.Second,
+	}
+	go func() {
+		log.Printf("Quota Engine metrics listening on %s/metrics", metricsAddr)
+		if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("metrics server error: %v", err)
+		}
+	}()
 
 	// 1. Redis bağlantısı
 	rdb := redis.NewClient(&redis.Options{
@@ -61,6 +79,12 @@ func main() {
 	batchWriter := storage.NewBatchWriter(persister, storage.BatchWriterConfig{
 		BatchSize:     storage.DefaultBatchSize,
 		FlushInterval: storage.DefaultFlushInterval,
+		OnFlush: func(batchSize int, duration time.Duration, err error) {
+			telemetry.DBBatchFlushDuration.Observe(duration.Seconds())
+			if err == nil {
+				telemetry.DBBatchSize.Observe(float64(batchSize))
+			}
+		},
 	})
 
 	// 3. Kafka Consumer (cdr-events) ve Alert Producer (quota-alerts)
@@ -108,8 +132,10 @@ func main() {
 
 			m := msg
 			err = pool.Submit(consumerCtx, func(ctx context.Context) {
+				telemetry.WorkerQueueDepth.Set(float64(pool.QueueLen()))
 				handleMessage(ctx, consumer, engine, batchWriter, m)
 			})
+			telemetry.WorkerQueueDepth.Set(float64(pool.QueueLen()))
 			if err != nil {
 				if errors.Is(err, context.Canceled) {
 					return
@@ -150,6 +176,11 @@ func main() {
 	log.Println("Flushing remaining CDR batch to PostgreSQL...")
 	batchWriter.Close()
 
+	// Adım D: Metrics HTTP sunucusunu kapat.
+	metricsCtx, cancelMetrics := context.WithTimeout(context.Background(), 3*time.Second)
+	_ = metricsServer.Shutdown(metricsCtx)
+	cancelMetrics()
+
 	log.Println("Quota Engine service stopped safely.")
 }
 
@@ -165,27 +196,32 @@ func handleMessage(
 
 	var event domain.CDREvent
 	if err := json.Unmarshal(msg.Value, &event); err != nil {
+		telemetry.CDRProcessedTotal.WithLabelValues("invalid").Inc()
 		log.Printf("poison pill (invalid json) at partition=%d offset=%d: %v", msg.Partition, msg.Offset, err)
 		commitOrLog(jobCtx, consumer, msg)
 		return
 	}
 
 	if err := event.Validate(); err != nil {
+		telemetry.CDRProcessedTotal.WithLabelValues("invalid").Inc()
 		log.Printf("poison pill (validation failed) event_id=%s partition=%d offset=%d: %v", event.EventID, msg.Partition, msg.Offset, err)
 		commitOrLog(jobCtx, consumer, msg)
 		return
 	}
 
 	if err := engine.ProcessCDR(jobCtx, event); err != nil {
+		telemetry.CDRProcessedTotal.WithLabelValues("error").Inc()
 		log.Printf("failed to process cdr event_id=%s subscriber=%s: %v", event.EventID, event.SubscriberID, err)
 		return
 	}
 
 	if err := batchWriter.Add(jobCtx, event); err != nil {
+		telemetry.CDRProcessedTotal.WithLabelValues("error").Inc()
 		log.Printf("failed to enqueue cdr for batch persistence event_id=%s: %v", event.EventID, err)
 		return
 	}
 
+	telemetry.CDRProcessedTotal.WithLabelValues("success").Inc()
 	commitOrLog(jobCtx, consumer, msg)
 }
 

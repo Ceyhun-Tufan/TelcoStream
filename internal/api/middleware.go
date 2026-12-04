@@ -4,6 +4,7 @@ import (
 	"net/http"
 
 	"telco-stream/internal/ratelimit"
+	"telco-stream/pkg/telemetry"
 )
 
 // RateLimitMiddleware gelen istekleri abone veya IP bazında sınırlar.
@@ -27,6 +28,7 @@ func RateLimitMiddleware(limiter *ratelimit.Limiter) func(next http.Handler) htt
 
 			// limit kontrol
 			if !allowed {
+				telemetry.RateLimitRejectedTotal.Inc()
 				w.Header().Set("Content-Type", "application/json")
 				w.Header().Set("Retry-After", "1")
 				w.WriteHeader(http.StatusTooManyRequests)

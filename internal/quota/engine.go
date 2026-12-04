@@ -7,6 +7,7 @@ import (
 
 	"telco-stream/internal/domain"
 	"telco-stream/internal/kafka"
+	"telco-stream/pkg/telemetry"
 
 	"github.com/redis/go-redis/v9"
 )
@@ -64,6 +65,7 @@ func (e *Engine) ProcessCDR(ctx context.Context, event domain.CDREvent) error {
 		if err := e.alertProducer.PublishAlert(ctx, alert); err != nil {
 			return fmt.Errorf("failed to publish quota alert for %s: %w", event.SubscriberID, err)
 		}
+		telemetry.QuotaAlertsTotal.WithLabelValues(alert.AlertType).Inc()
 	}
 
 	return nil

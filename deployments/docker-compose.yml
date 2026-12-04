@@ -49,10 +49,42 @@ services:
     networks:
       - telco-net
 
+  # 4. Prometheus Metrik Toplayıcı
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: telco-prometheus
+    ports:
+      - "9091:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    networks:
+      - telco-net
+
+  # 5. Grafana Dashboard
+  grafana:
+    image: grafana/grafana:latest
+    container_name: telco-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+    networks:
+      - telco-net
+
 volumes:
   redis_data:
   postgres_data:
   kafka_data:
+  grafana_data:
 
 networks:
   telco-net:

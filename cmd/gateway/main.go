@@ -13,6 +13,7 @@ import (
 	"telco-stream/internal/api"
 	"telco-stream/internal/kafka"
 	"telco-stream/internal/ratelimit"
+	"telco-stream/pkg/telemetry"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -50,6 +51,9 @@ func main() {
 	r.Use(middleware.RequestID)
 	r.Use(middleware.Logger)    // Her isteği loglar
 	r.Use(middleware.Recoverer) // Panic durumunda sunucunun çökmesini engeller
+	r.Use(telemetry.HTTPMetricsMiddleware)
+
+	r.Handle("/metrics", telemetry.Handler())
 
 	r.Get("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
